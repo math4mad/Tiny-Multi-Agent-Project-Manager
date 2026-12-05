@@ -74,5 +74,21 @@ task in that project instead of keeping a parallel list.
 
 ## iCloud
 
-同名同步文件夹：`~/Library/Mobile Documents/com~apple~CloudDocs/Tiny-Multi-Agent-Project-Manager`
-（终端访问 iCloud 需要给终端 **完全磁盘访问** 权限）
+同名同步文件夹：
+`~/Library/Mobile Documents/com~apple~CloudDocs/Tiny-Multi-Agent-Project-Manager`
+
+它是仓库的一个**只读镜像**（不含 `.git`、`node_modules`、`dist`、`.build`、`.vite`、`.env`），
+用来在 Finder / iPad / 手机上读项目。每次改完代码或文档后同步一次：
+
+```sh
+cd Main
+npm run icloud:sync        # = ./scripts/icloud-sync.sh
+./scripts/icloud-sync.sh --dry-run   # 先看会改什么
+```
+
+镜像只增不删（没有 `--delete`），在 iCloud 里手动加的文件不会被覆盖掉。
+
+- 写 iCloud 子路径不需要特殊权限；**列目录**需要给终端 **完全磁盘访问**，
+  否则 `ls ~/Library/Mobile Documents/com~apple~CloudDocs` 会报 *Operation not permitted*。
+  验证镜像用 Spotlight：
+  `mdfind -onlyin ~/Library/Mobile\ Documents "Tiny-Multi-Agent"`

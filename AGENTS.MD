@@ -77,9 +77,16 @@ task in that project instead of keeping a parallel list.
 同名同步文件夹：
 `~/Library/Mobile Documents/com~apple~CloudDocs/Tiny-Multi-Agent-Project-Manager`
 
-它**只放一个文件**：`tiny-todo.json` —— 本项目的 App 链接配置
-（`projectKey` / `title` / `notes` / `color`，当前指向 `tiny-mapm`）。
-不是代码镜像，源码只留在 git 里。
+这里面是 **App 的 json**，不是源码：
+
+| 文件 | 作用 | 谁写 |
+| --- | --- | --- |
+| `todo.json` | 整个库（任务/项目/备忘录/链接/Agent），App 的 iCloud 同步文件 | App 自动读写 |
+| `tiny-todo.json` | App 链接配置（`projectKey` / `title` / `notes` / `color`），当前指向 `tiny-mapm` | `scripts/icloud-sync.sh` |
+
+App 的同步目录由 `Main/backend/main.ts` 的 `FOLDER_NAME` 决定（现已改为
+`Tiny-Multi-Agent-Project-Manager`），所以 Settings → iCloud Sync 里显示的路径就指向这个文件夹。
+**改 `FOLDER_NAME` 时先把旧的 `todo.json` 拷过来**，否则 App 开机会当成空库。
 
 ```sh
 cd Main
@@ -88,8 +95,7 @@ npm run icloud:sync              # tiny-todo.json → iCloud
 ./scripts/icloud-sync.sh --dry-run
 ```
 
-- iCloud 里的 `tiny-todo.json` 改完记得用 `--pull` 拉回并提交，否则下次 sync 会覆盖掉。
+- `todo.json` 由 App 自己管，**不要用 `icloud:sync` 覆盖**，也不要手改。
 - 写 iCloud 已知子路径不需要特殊权限；**列父目录**需要给终端 **完全磁盘访问**，
   否则 `ls ~/Library/Mobile Documents/com~apple~CloudDocs` 报 *Operation not permitted*。
-  验证用 `ls "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Tiny-Multi-Agent-Project-Manager"`
-  或 `mdfind -onlyin ~/Library/Mobile\ Documents "tiny-todo.json"`。
+  验证用 `ls "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Tiny-Multi-Agent-Project-Manager"`。

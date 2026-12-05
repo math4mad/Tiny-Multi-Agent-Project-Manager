@@ -1,0 +1,6 @@
+# The real code lives in worktrees, not in this root worktree.
+/Main/
+/worktree/
+
+# macOS
+.DS_Store

@@ -1,0 +1,475 @@
+/**
+ * Data model shared by the page and the backend.
+ *
+ * Everything is plain JSON so the whole library can live in a single file in
+ * iCloud Drive and merge item-by-item across devices (last write wins, per
+ * entity, by `updatedAt`).
+ */
+
+export const LIBRARY_VERSION = 8
+
+export type Id = string
+
+export type TaskStatus = 'open' | 'completed' | 'canceled'
+
+/** Kanban column a task lives in. `done` mirrors `status === 'completed'`. */
+export type KanbanStage = 'inbox' | 'todo' | 'doing' | 'done'
+
+export const KANBAN_STAGES: KanbanStage[] = ['inbox', 'todo', 'doing', 'done']
+
+/** Reserved shortcut kinds for the Stage 2 dock (not persisted yet). */
+export type ShortcutKind = 'url' | 'folder' | 'book'
+
+export interface ShortcutSlot {
+  kind: ShortcutKind
+  /** Where the shortcut points: a URL, a folder path, or a book path. */
+  target: string
+}
+
+/** `'someday'`, a local `YYYY-MM-DD` day, or null (= anytime / inbox). */
+export type When = 'someday' | string | null
+
+export type Priority = 0 | 1 | 2 | 3
+
+export type RepeatFreq = 'daily' | 'weekly' | 'monthly' | 'yearly'
+
+export interface RepeatRule {
+  freq: RepeatFreq
+  interval: number
+}
+
+export interface ChecklistItem {
+  id: Id
+  title: string
+  done: boolean
+}
+
+export interface Task {
+  id: Id
+  title: string
+  notes: string
+  status: TaskStatus
+  /** kanban column; derived from status/project/date for older libraries */
+  stage: KanbanStage
+  /** null = Inbox */
+  projectId: Id | null
+  tagIds: Id[]
+  /** scheduled bucket: a day key, 'someday', or null */
+  when: When
+  /** hard due date, a day key */
+  deadline: string | null
+  priority: Priority
+  checklist: ChecklistItem[]
+  repeat: RepeatRule | null
+  /** manual ordering inside a list */
+  order: number
+  createdAt: string
+  updatedAt: string
+  completedAt: string | null
+  /** tombstones keep deletions in sync across devices */
+  deletedAt: string | null
+}
+
+
+/* ─────────────────────────── Agent configuration (Stage 10) ───────────────
+ *
+ * Migrated from Agent-Academy (only the configuration half; the BrainStorm
+ * meeting room is a later stage). Everything here syncs through iCloud except
+ * the API keys themselves: a provider stores the *name* of the environment
+ * variable (`apiKeyEnv`) while the key value lives in the local app store
+ * (`secret.<providerId>`) and never enters the library file.
+ */
+
+/** v1: every provider is an OpenAI-compatible endpoint. */
+export type ProviderKind = 'openai-compatible'
+
+/** Free (incl. local) vs paid — paid models may only run plan/decision/review. */
+export type Billing = 'free' | 'paid'
+export const BILLING_TIERS: Billing[] = ['free', 'paid']
+
+export interface AgentProvider {
+  id: Id
+  name: string
+  kind: ProviderKind
+  /** OpenAI-compatible base URL, including /v1 */
+  baseURL: string
+  /** environment variable that may hold the key; the key itself is local-only */
+  apiKeyEnv: string
+  apiKeyRequired: boolean
+  /** shipped with the app (still editable / removable) */
+  builtin: boolean
+  order: number
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+}
+
+export interface AgentModel {
+  /** `${providerId}/${providerModelId}`, so a call log can be reconciled */
+  id: Id
+  providerId: Id
+  providerModelId: string
+  label: string
+  billing: Billing
+  contextWindow?: number
+  enabled: boolean
+  builtin: boolean
+  order: number
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+}
+
+/** HMDD roles (ref1) plus the BrainStorm roles kept for the meeting room. */
+export const AGENT_ROLES = [
+  'worker',
+  'coding-reviewer',
+  'brainstorm-reviewer',
+  'fusion',
+  'orchestrator',
+  'discussant',
+  'summarizer',
+] as const
+export type AgentRole = (typeof AGENT_ROLES)[number]
+
+export const AGENT_TASK_TYPES = ['coding', 'test', 'plan', 'decision', 'review', 'fusion'] as const
+export type AgentTaskType = (typeof AGENT_TASK_TYPES)[number]
+
+/** Paid models are only allowed for these task types — under the strict policy. */
+export const PAID_TASK_TYPES: AgentTaskType[] = ['plan', 'decision', 'review']
+
+/**
+ * How strictly money is guarded. Agent-Academy's rule ("付费只做规划/决策/审核")
+ * is a *policy*, not a law of physics: someone paying for DeepSeek wants to code
+ * with it. `any` (the default here) lets any enabled binding run; `strict`
+ * enforces the Academy matrix and is what a shared/free-first setup should use.
+ */
+export type BillingPolicy = 'any' | 'strict'
+export const BILLING_POLICIES: BillingPolicy[] = ['any', 'strict']
+
+export const ROLE_TASK_CONSTRAINTS: Record<AgentRole, AgentTaskType[]> = {
+  worker: ['coding', 'test'],
+  'coding-reviewer': ['review'],
+  'brainstorm-reviewer': ['review'],
+  fusion: ['fusion'],
+  orchestrator: ['plan', 'decision'],
+  discussant: ['plan', 'decision'],
+  summarizer: ['decision', 'fusion'],
+}
+
+/** One agent instance: a role + a task type + the model it runs on. */
+export interface AgentProfile {
+  id: Id
+  /** Owly / Falcon … — same convention as Agent-Academy */
+  name: string
+  role: AgentRole
+  taskType: AgentTaskType
+  /** null = not bound yet (accounted for in the UI, refused by dispatch) */
+  modelId: Id | null
+  systemPrompt: string
+  /** MCP servers this agent may call */
+  mcpServerIds: Id[]
+  enabled: boolean
+  order: number
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+}
+
+export type McpTransport = 'http' | 'stdio'
+
+/** A global MCP endpoint. The app's own server is the builtin one. */
+export interface McpServer {
+  id: Id
+  name: string
+  transport: McpTransport
+  /** http: the endpoint URL; stdio: the command to run */
+  endpoint: string
+  /** stdio only */
+  args: string[]
+  /** env var / local secret holding the bearer token, if the server needs one */
+  tokenEnv: string
+  /** the Todo MCP server itself (its URL and token come from the app) */
+  builtin: boolean
+  enabled: boolean
+  order: number
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+}
+
+/* ─────────────────────────── Agent dispatch (Stage 11) ──────────────────── */
+
+/** Where a dispatch can fail — same codes the configuration panel shows. */
+export const AGENT_ERROR_CODES = [
+  'INVALID_PARAMS',
+  'NO_MODEL_BOUND',
+  'MODEL_DISABLED',
+  'PROVIDER_MISSING',
+  'PAID_MODEL_NOT_ALLOWED_FOR_TASK',
+  'ROLE_TASK_NOT_ALLOWED',
+  'MISSING_API_KEY',
+  'PROVIDER_UNAVAILABLE',
+  'MODEL_CALL_FAILED',
+  'TIMEOUT',
+  'CANCELED',
+  'INTERNAL',
+] as const
+export type AgentErrorCode = (typeof AGENT_ERROR_CODES)[number]
+
+export type RunStatus = 'running' | 'ok' | 'error' | 'canceled'
+
+/**
+ * One dispatch of one agent. Written twice — `running` when it starts, then
+ * finalised — so the history keeps the timing of a parallel run and stays
+ * readable after the agent or its model is edited / deleted (hence the name,
+ * model and billing snapshots).
+ */
+export interface AgentRun {
+  id: Id
+  agentId: Id
+  agentName: string
+  modelId: Id
+  billing: Billing
+  role: AgentRole
+  taskType: AgentTaskType
+  /** the to-do this was dispatched for, when there was one */
+  taskId: Id | null
+  projectId: Id | null
+  prompt: string
+  status: RunStatus
+  errorCode: AgentErrorCode | null
+  error: string
+  output: string
+  durationMs: number
+  startedAt: string
+  finishedAt: string | null
+  deletedAt: string | null
+  updatedAt: string
+}
+
+export function isRunFinished(run: AgentRun): boolean {
+  return run.status !== 'running'
+}
+
+export function isTaskAllowedForRole(role: AgentRole, taskType: AgentTaskType): boolean {
+  return ROLE_TASK_CONSTRAINTS[role].includes(taskType)
+}
+
+export function isTaskAllowedForBilling(
+  billing: Billing,
+  taskType: AgentTaskType,
+  policy: BillingPolicy = 'any',
+): boolean {
+  if (policy === 'any') return true
+  return billing === 'free' || PAID_TASK_TYPES.includes(taskType)
+}
+
+/**
+ * A markdown memo attached to a to-do. One to-do can own any number of memos;
+ * `taskId` is nullable so a memo survives (as a loose note) if its to-do is
+ * deleted, and can be re-attached later.
+ */
+export interface Memo {
+  id: Id
+  taskId: Id | null
+  title: string
+  /** markdown source */
+  body: string
+  pinned: boolean
+  order: number
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+}
+
+/**
+ * Where a project's source lives (Stage 7). `local` is an absolute folder path
+ * on this machine; `remote` is a git URL the backend clones into the app cache
+ * the first time the graph is opened.
+ */
+export type RepoKind = 'local' | 'remote'
+
+export const REPO_KINDS: RepoKind[] = ['local', 'remote']
+
+export interface RepoRef {
+  kind: RepoKind
+  /** absolute folder path (`local`) or a git URL such as https://…/repo.git (`remote`) */
+  target: string
+}
+
+export interface Project {
+  id: Id
+  /** stable, human-typable handle used by `tiny-todo://projects/<key>` */
+  key: string
+  title: string
+  notes: string
+  areaId: Id | null
+  color: string
+  icon: string
+  /** null = this project has no git repo, so no git tree is shown */
+  repo: RepoRef | null
+  order: number
+  createdAt: string
+  updatedAt: string
+  completedAt: string | null
+  deletedAt: string | null
+}
+
+export interface Area {
+  id: Id
+  title: string
+  color: string
+  order: number
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+}
+
+export interface Tag {
+  id: Id
+  title: string
+  color: string
+  order: number
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+}
+
+/**
+ * A skill from the SKILL-ROUTE catalog attached to a project.
+ *
+ * The skill itself lives outside the library (it is a file on disk, see
+ * `shared/skills.ts`); only the link is persisted, so attaching a skill costs
+ * a few bytes and syncs through iCloud like everything else.
+ */
+export interface SkillLink {
+  id: Id
+  /** catalog id, e.g. `sk_repo-frontend-tinyjs` */
+  skillId: string
+  projectId: Id
+  /** what this project uses the skill for */
+  note: string
+  order: number
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+}
+
+/**
+ * How a shelf link may be consumed. `human-only` keeps it out of agent reach
+ * (a login wall, a site that forbids scraping); `mcp-proxy` lets the backend
+ * fetch and clean the page; `api-endpoint` says the URL already returns data an
+ * agent can read verbatim (JSON, plain text).
+ */
+export type LinkAccessMode = 'human-only' | 'mcp-proxy' | 'api-endpoint'
+
+export const LINK_ACCESS_MODES: LinkAccessMode[] = ['human-only', 'mcp-proxy', 'api-endpoint']
+
+/**
+ * A dev web link kept in the dock's link shelf (Stage 6).
+ *
+ * Both the link and its category live in the library so they sync through
+ * iCloud like everything else; nothing about a link is fetched at runtime, so
+ * the page works offline and the catalog is yours to edit.
+ */
+export interface WebLink {
+  id: Id
+  /** null = 未分类 / no category */
+  categoryId: Id | null
+  title: string
+  url: string
+  notes: string
+  /** how an agent may read it — see `LinkAccessMode` */
+  accessMode: LinkAccessMode
+  /** stuck to the top of its category */
+  pinned: boolean
+  order: number
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+}
+
+/** A user-edit group of links, e.g. “TS/JS”, “LLM”. */
+export interface LinkCategory {
+  id: Id
+  title: string
+  color: string
+  order: number
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+}
+
+export interface Library {
+  version: number
+  tasks: Task[]
+  memos: Memo[]
+  projects: Project[]
+  areas: Area[]
+  tags: Tag[]
+  skillLinks: SkillLink[]
+  linkCategories: LinkCategory[]
+  links: WebLink[]
+  agentProviders: AgentProvider[]
+  agentModels: AgentModel[]
+  agents: AgentProfile[]
+  mcpServers: McpServer[]
+  agentRuns: AgentRun[]
+  /** whether the paid-model restriction is enforced (Stage 11) */
+  billingPolicy: BillingPolicy
+  /** set once the starter catalog has been laid down; null = never seeded */
+  linksSeededAt: string | null
+  /** set once the default providers / models / agents have been laid down */
+  agentsSeededAt: string | null
+  updatedAt: string
+}
+
+export const PROJECT_COLORS = [
+  '#6d5efc',
+  '#0a84ff',
+  '#30b0c7',
+  '#30d158',
+  '#ff9f0a',
+  '#ff453a',
+  '#ff375f',
+  '#bf5af2',
+] as const
+
+export const PRIORITY_COLORS: Record<Priority, string> = {
+  0: 'transparent',
+  1: '#0a84ff',
+  2: '#ff9f0a',
+  3: '#ff453a',
+}
+
+export function createId(prefix = 'id'): Id {
+  const random =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID().replaceAll('-', '').slice(0, 12)
+      : Math.random().toString(36).slice(2, 14)
+  return `${prefix}_${random}`
+}
+
+export function emptyLibrary(): Library {
+  return {
+    version: LIBRARY_VERSION,
+    tasks: [],
+    memos: [],
+    projects: [],
+    areas: [],
+    tags: [],
+    skillLinks: [],
+    linkCategories: [],
+    links: [],
+    agentProviders: [],
+    agentModels: [],
+    agents: [],
+    mcpServers: [],
+    agentRuns: [],
+    billingPolicy: 'any',
+    linksSeededAt: null,
+    agentsSeededAt: null,
+    updatedAt: new Date().toISOString(),
+  }
+}

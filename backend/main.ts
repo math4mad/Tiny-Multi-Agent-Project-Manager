@@ -1,0 +1,900 @@
+// tinyjs backend — full system access via txiki.js (the 'tjs' global).
+// Owns the iCloud Drive file, the menu bar, and the tray.
+import { mergeLibraries, normalizeLibrary } from '../src/shared/library'
+import { createId } from '../src/shared/types'
+import { normalizeCatalog } from '../src/shared/skills'
+import type { AgentModel, AgentProvider, Library, RepoRef } from '../src/shared/types'
+import { createMcpServer, type McpServerHandle } from './mcp'
+import { gitGraph } from './git'
+import { keyFor, loadEnv, providerStatuses, testModel } from './agents'
+import {
+  blockedRun,
+  runAgent,
+  runBlocker,
+  startRun,
+  type DispatchContext,
+  type DispatchAgentInput,
+} from './dispatch'
+
+const FILE_NAME = 'todo.json'
+const FOLDER_NAME = 'Todo'
+
+/** Default localhost port for the MCP endpoint. */
+const MCP_PORT = 7317
+
+type SyncMode = 'icloud' | 'local'
+
+interface Summary {
+  today: number
+  overdue: number
+  inbox: number
+}
+
+type NativeLang = 'en' | 'zh'
+
+const NATIVE = {
+  en: {
+    file: 'File',
+    newTodo: 'New To-do',
+    newProject: 'New Project',
+    sync: 'Sync Now',
+    closeWindow: 'Close Window',
+    settings: 'Settings…',
+    view: 'View',
+    inbox: 'Inbox',
+    today: 'Today',
+    upcoming: 'Upcoming',
+    anytime: 'Anytime',
+    someday: 'Someday',
+    logbook: 'Logbook',
+    kanban: 'Board',
+    skills: 'Skills',
+    links: 'Links',
+    toggleDetails: 'Toggle Details',
+    find: 'Find To-dos…',
+    help: 'Help',
+    open: 'Open Todo',
+    overdue: 'Overdue',
+    quit: 'Quit Todo',
+    tooltip: (today: number, inbox: number) => `Todo — ${today} today, ${inbox} in Inbox`,
+  },
+  zh: {
+    file: '文件',
+    newTodo: '新建待办',
+    newProject: '新建项目',
+    sync: '立即同步',
+    closeWindow: '关闭窗口',
+    settings: '设置…',
+    view: '视图',
+    inbox: '收件箱',
+    today: '今天',
+    upcoming: '即将到来',
+    anytime: '随时',
+    someday: '某天',
+    logbook: '日志',
+    kanban: '看板',
+    skills: '技能',
+    links: '链接',
+    toggleDetails: '显示详情',
+    find: '查找待办…',
+    help: '帮助',
+    open: '打开 Todo',
+    overdue: '已逾期',
+    quit: '退出 Todo',
+    tooltip: (today: number, inbox: number) => `Todo — 今天 ${today} 条，收件箱 ${inbox} 条`,
+  },
+} satisfies Record<NativeLang, Record<string, unknown>>
+
+let uiLanguage: NativeLang = 'en'
+
+function detectNativeLang(tag?: string | null): NativeLang {
+  return tag?.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+}
+
+let syncDir: string | null = null
+let syncFile: string | null = null
+let syncMode: SyncMode = 'local'
+let lastWritten = ''
+let watcher: { close: () => void } | null = null
+let remoteTimer: ReturnType<typeof setTimeout> | null = null
+let summary: Summary = { today: 0, overdue: 0, inbox: 0 }
+let writeQueue: Promise<unknown> = Promise.resolve()
+
+/** Last library the page handed us; newer than disk between debounced saves. */
+let lastKnown: Library | null = null
+let mcp: McpServerHandle | null = null
+let mcpStarting: Promise<McpServerHandle | null> | null = null
+let mcpEnabled = true
+let mcpToken = ''
+let mcpPort = MCP_PORT
+let mcpCalls = 0
+let mcpLastCallAt: string | null = null
+let mcpError: string | null = null
+
+/** Where SKILL-ROUTE lives; overridable through the app store. */
+const SKILL_ROUTE_DIR_KEY = 'skills.root'
+let skillRouteDir = ''
+/** Last catalog read off disk, handed to the MCP server too. */
+let skillCatalog: ReturnType<typeof normalizeCatalog> | null = null
+
+function makeToken(): string {
+  const bytes = new Uint8Array(18)
+  crypto.getRandomValues(bytes)
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function decode(bytes: Uint8Array): string {
+  return new TextDecoder().decode(bytes)
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await tjs.stat(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function enqueue<T>(task: () => Promise<T>): Promise<T> {
+  const run = writeQueue.then(task, task)
+  writeQueue = run.catch(() => undefined)
+  return run
+}
+
+async function resolveStorage(app: TinyApp): Promise<void> {
+  const paths = await app.paths()
+  const iCloudDrive = `${paths.home}/Library/Mobile Documents/com~apple~CloudDocs`
+
+  if (await exists(iCloudDrive)) {
+    syncMode = 'icloud'
+    syncDir = `${iCloudDrive}/${FOLDER_NAME}`
+  } else {
+    syncMode = 'local'
+    syncDir = paths.data
+  }
+
+  try {
+    await tjs.makeDir(syncDir, { recursive: true })
+    // iCloud Drive can be visible but not readable (no Files-and-Folders
+    // permission, data not yet downloaded). Fall back to app data rather than
+    // failing every save with EPERM.
+    const probe = `${syncDir}/.write-probe`
+    await tjs.writeFile(probe, 'ok')
+    await tjs.remove(probe)
+  } catch (error) {
+    console.error('todo: storage probe failed, using app data', error)
+    syncMode = 'local'
+    syncDir = paths.data
+    await tjs.makeDir(syncDir, { recursive: true })
+  }
+
+  syncFile = `${syncDir}/${FILE_NAME}`
+}
+
+interface DiskRead {
+  library: Library | null
+  raw: string
+  corrupt: boolean
+}
+
+async function readDisk(): Promise<DiskRead> {
+  if (!syncFile || !(await exists(syncFile))) return { library: null, raw: '', corrupt: false }
+  try {
+    const raw = decode(await tjs.readFile(syncFile))
+    return { library: normalizeLibrary(JSON.parse(raw)), raw, corrupt: false }
+  } catch {
+    return { library: null, raw: '', corrupt: true }
+  }
+}
+
+async function writeDisk(library: Library): Promise<void> {
+  if (!syncFile) throw new Error('Storage is not ready yet')
+  const json = JSON.stringify(library)
+  const temp = `${syncFile}.tmp`
+  await tjs.writeFile(temp, json)
+  await tjs.rename(temp, syncFile)
+  lastWritten = json
+}
+
+/** Freshest library: page state beats disk, but disk may hold another device's edits. */
+async function currentLibrary(): Promise<Library> {
+  const disk = await readDisk()
+  const base = lastKnown ?? disk.library
+  if (base && disk.library) return mergeLibraries(base, disk.library)
+  return base ?? disk.library ?? normalizeLibrary(null)
+}
+
+/**
+ * Mutate the library from the MCP side: merge with disk, write, and push the
+ * result to the page so the window reflects the agent's changes immediately.
+ */
+async function mutateLibrary(
+  app: TinyApp,
+  mutate: (library: Library) => Library,
+): Promise<Library> {
+  return enqueue(async () => {
+    const before = await currentLibrary()
+    const mutated = mutate(structuredCloneLike(before))
+    const incoming = normalizeLibrary(mutated)
+    incoming.updatedAt = new Date().toISOString()
+    const disk = await readDisk()
+    const merged = disk.library ? mergeLibraries(disk.library, incoming) : incoming
+    await writeDisk(merged)
+    lastKnown = merged
+    app.push('sync:remote', { library: merged, path: syncFile, mode: syncMode })
+    updateTray(app)
+    return merged
+  })
+}
+
+function structuredCloneLike(library: Library): Library {
+  return JSON.parse(JSON.stringify(library)) as Library
+}
+
+function mcpStatus() {
+  const url = mcp ? mcp.url : null
+  return {
+    enabled: mcpEnabled,
+    running: Boolean(mcp),
+    port: mcp ? mcp.port : mcpPort,
+    url,
+    sseUrl: mcp ? mcp.sseUrl : null,
+    token: mcpToken,
+    calls: mcpCalls,
+    lastCallAt: mcpLastCallAt,
+    error: mcpError,
+    config: url
+      ? {
+          mcpServers: {
+            todo: {
+              type: 'http',
+              url,
+              headers: { Authorization: `Bearer ${mcpToken}` },
+            },
+          },
+        }
+      : null,
+  }
+}
+
+/**
+ * Stage 11 — run one or more agents on a prompt.
+ *
+ * Rows are written twice: `running` before the calls start (so the UI can show
+ * "3 workers in flight") and finalised after. A blocked agent never opens a
+ * socket, but it still gets a run row with the reason, which is what makes a
+ * misconfiguration visible instead of silent.
+ */
+async function dispatchAgents(
+  app: TinyApp,
+  params: {
+    agentIds?: string[]
+    role?: string
+    taskType?: string
+    prompt?: string
+    taskId?: string | null
+    projectId?: string | null
+  },
+) {
+  const prompt = String(params.prompt ?? '').trim()
+  if (!prompt) throw new Error('prompt is required')
+
+  const paths = await app.paths()
+  const library = await currentLibrary()
+  const { values } = await loadEnv(paths.data, paths.home)
+  const models = new Map(library.agentModels.filter((m) => !m.deletedAt).map((m) => [m.id, m]))
+  const providers = new Map(library.agentProviders.filter((p) => !p.deletedAt).map((p) => [p.id, p]))
+
+  const wanted = new Set(params.agentIds ?? [])
+  const candidates = library.agents.filter((agent) => {
+    if (agent.deletedAt) return false
+    if (wanted.size > 0) return wanted.has(agent.id)
+    if (params.role && agent.role !== params.role) return false
+    if (params.taskType && agent.taskType !== params.taskType) return false
+    return true
+  })
+  if (candidates.length === 0) throw new Error('No agent matches that selector')
+
+  const context: DispatchContext = {
+    prompt,
+    taskId: params.taskId ?? null,
+    projectId: params.projectId ?? null,
+  }
+
+  const options = {
+    keyFor: (provider: { apiKeyEnv: string }) => keyFor(provider as never, values).key,
+    now: () => new Date().toISOString(),
+    idFor: () => createId('run'),
+  }
+
+  const inputs: DispatchAgentInput[] = []
+  const skipped: { agentId: string; errorCode: string }[] = []
+  const blocked = []
+  for (const agent of candidates) {
+    const model = agent.modelId ? (models.get(agent.modelId) ?? null) : null
+    const provider = model ? (providers.get(model.providerId) ?? null) : null
+    const blocker = runBlocker(agent, model, provider, library.billingPolicy ?? 'any')
+    if (blocker) {
+      skipped.push({ agentId: agent.id, errorCode: blocker })
+      // recorded, but nothing was sent — that is the point of checking first
+      blocked.push(blockedRun(agent, model, context, blocker, options))
+      continue
+    }
+    inputs.push({ agent, model: model as NonNullable<typeof model>, provider: provider as NonNullable<typeof provider> })
+  }
+
+  const started = inputs.map((input) => startRun(input, context, options))
+  const rows = [...started, ...blocked]
+  await mutateLibrary(app, (library) => ({ ...library, agentRuns: [...rows, ...library.agentRuns] }))
+
+  const finished = await Promise.all(
+    inputs.map((input, index) => runAgent(library, input, started[index], context, options)),
+  )
+
+  const byId = new Map(finished.map((run) => [run.id, run]))
+  await mutateLibrary(app, (library) => ({
+    ...library,
+    agentRuns: library.agentRuns.map((run) => byId.get(run.id) ?? run),
+  }))
+
+  return { runs: [...finished, ...blocked], skipped }
+}
+
+/**
+ * Stage 10 — hand other agents the connection details.
+ *
+ * Agents and MCP clients cannot read the app's store, so the live URL + token
+ * are mirrored to a file next to the app data whenever the server starts or its
+ * token is rotated. That is the file to point a new client at instead of
+ * copy-pasting a token that may have changed since.
+ */
+async function writeMcpDescriptor(app: TinyApp): Promise<string | null> {
+  if (!mcp) return null
+  try {
+    const paths = await app.paths()
+    const file = `${paths.data}/mcp.json`
+    const body = {
+      name: 'todo',
+      transport: 'http',
+      url: mcp.url,
+      sseUrl: mcp.sseUrl,
+      authorization: `Bearer ${mcpToken}`,
+      token: mcpToken,
+      health: `${mcp.url.replace(/\/mcp$/, '')}/health`,
+      updatedAt: new Date().toISOString(),
+      config: mcpStatus().config,
+    }
+    await tjs.writeFile(file, JSON.stringify(body, null, 2))
+    return file
+  } catch {
+    return null
+  }
+}
+
+async function startMcp(app: TinyApp): Promise<McpServerHandle | null> {
+  if (mcp) return mcp
+  if (!mcpEnabled) return null
+  if (mcpStarting) return mcpStarting
+
+  mcpStarting = (async () => {
+    try {
+      const server = createMcpServer({
+        token: mcpToken,
+        port: mcpPort,
+        version: (await app.info()).version,
+        store: {
+          read: currentLibrary,
+          write: (mutate) => mutateLibrary(app, mutate),
+        },
+        onActivity: ({ tool, at }) => {
+          mcpCalls += 1
+          mcpLastCallAt = at
+          app.push('mcp:activity', { tool, at, calls: mcpCalls })
+        },
+        onLog: (message) => console.log(`todo mcp: ${message}`),
+        tokenHint: `${(await app.paths()).data}/mcp.json`,
+        catalog: async () => (await readSkillCatalog()).catalog,
+        // Stage 10: the agent panel and `provider_status` ask this, never for keys.
+        dispatch: (params) => dispatchAgents(app, params),
+        testAgent: async (id: string) => {
+          const library = await currentLibrary()
+          const paths = await app.paths()
+          const agent = library.agents.find((item) => item.id === id && !item.deletedAt)
+          if (!agent) throw new Error(`No agent with id ${id}`)
+          const model = library.agentModels.find((item) => item.id === agent.modelId && !item.deletedAt)
+          if (!model) throw new Error(`Agent ${id} has no model bound`)
+          const provider = library.agentProviders.find(
+            (item) => item.id === model.providerId && !item.deletedAt,
+          )
+          if (!provider) throw new Error(`Model ${model.id} has no provider`)
+          return testModel(provider, model, paths.data, paths.home)
+        },
+        providerKeys: async () => {
+          const paths = await app.paths()
+          const library = await currentLibrary()
+          const statuses = await providerStatuses(library.agentProviders, paths.data, paths.home)
+          return statuses.map(({ id, apiKeyEnv, present, matchedEnv }) => ({ id, apiKeyEnv, present, matchedEnv }))
+        },
+      }).start()
+      mcp = await server
+      mcpError = null
+      if (mcp.port !== mcpPort) {
+        mcpPort = mcp.port
+        void app.store.set('mcp.port', mcpPort)
+      }
+      const descriptor = await writeMcpDescriptor(app)
+      // Keep the library's builtin MCP row pointing at the live URL: the port
+      // moves, and a stale endpoint in the copied agent config is a silent trap.
+      void mutateLibrary(app, (library) => ({
+        ...library,
+        mcpServers: library.mcpServers.map((server) =>
+          server.builtin && !server.deletedAt
+            ? { ...server, endpoint: mcp!.url, updatedAt: new Date().toISOString() }
+            : server,
+        ),
+      }))
+      app.push('mcp:status', mcpStatus())
+      console.log(`todo mcp: listening on ${mcp.url}`)
+      if (descriptor) console.log(`todo mcp: connection details in ${descriptor}`)
+      return mcp
+    } catch (error) {
+      mcpError = error instanceof Error ? error.message : String(error)
+      app.push('mcp:status', mcpStatus())
+      console.error('todo mcp: failed to start', error)
+      return null
+    } finally {
+      mcpStarting = null
+    }
+  })()
+
+  return mcpStarting
+}
+
+async function stopMcp(app: TinyApp): Promise<void> {
+  const running = mcp
+  mcp = null
+  if (running) {
+    try {
+      await running.close()
+    } catch {
+      // already closed
+    }
+  }
+  app.push('mcp:status', mcpStatus())
+}
+
+function beginWatching(app: TinyApp): void {
+  if (!syncDir || watcher) return
+  try {
+    watcher = tjs.watch(syncDir, (filename) => {
+      if (!filename.endsWith(FILE_NAME)) return
+      if (remoteTimer) clearTimeout(remoteTimer)
+      remoteTimer = setTimeout(() => {
+        remoteTimer = null
+        void readDisk().then((disk) => {
+          if (!disk.library) return
+          if (disk.raw === lastWritten) return
+          lastWritten = disk.raw
+          app.push('sync:remote', {
+            library: disk.library,
+            path: syncFile,
+            mode: syncMode,
+          })
+        })
+      }, 200)
+    })
+  } catch (error) {
+    console.error('todo: file watcher failed', error)
+  }
+}
+
+function trayMenu(): TinyMenuItem[] {
+  const l = NATIVE[uiLanguage]
+  const items: TinyMenuItem[] = [
+    { id: 'show', label: l.open },
+    { id: 'new-task', label: l.newTodo },
+    { separator: true },
+    { id: 'count-today', label: `${l.today} · ${summary.today}`, enabled: false },
+    { id: 'count-inbox', label: `${l.inbox} · ${summary.inbox}`, enabled: false },
+  ]
+  if (summary.overdue > 0) {
+    items.push({ id: 'count-overdue', label: `${l.overdue} · ${summary.overdue}`, enabled: false })
+  }
+  items.push(
+    { separator: true },
+    { id: 'sync', label: l.sync },
+    { separator: true },
+    { id: 'quit', label: l.quit },
+  )
+  return items
+}
+
+function updateTray(app: TinyApp): void {
+  const os = app.system.os()
+  const icon = os === 'macos' ? 'sf:checklist' : os === 'windows' ? 'emoji:☑' : undefined
+  try {
+    app.tray.set({
+      icon,
+      title: summary.today > 0 ? String(summary.today) : '',
+      titleFont: 'monospacedDigit',
+      tooltip: NATIVE[uiLanguage].tooltip(summary.today, summary.inbox),
+      primaryAction: true,
+      menu: trayMenu(),
+    })
+    app.badge(summary.today > 0 ? String(summary.today) : '')
+  } catch (error) {
+    console.error('todo: tray update failed', error)
+  }
+}
+
+function setupMenu(app: TinyApp): void {
+  const isMac = app.system.isMacOS()
+  const l = NATIVE[uiLanguage]
+  const menus: TinyMenu[] = []
+
+  if (isMac) {
+    menus.push({
+      role: 'app',
+      items: [{ id: 'settings', label: l.settings, key: ',' }],
+    })
+  }
+
+  menus.push({
+    title: l.file,
+    items: [
+      { id: 'new-task', label: l.newTodo, key: 'n' },
+      { id: 'new-project', label: l.newProject, key: 'N' },
+      { separator: true },
+      { id: 'sync', label: l.sync, key: 'R' },
+      ...(isMac ? [] : [{ separator: true }, { id: 'settings', label: l.settings, key: ',' }]),
+      { separator: true },
+      { id: 'close-window', label: l.closeWindow, key: 'w' },
+    ],
+  })
+
+  menus.push({
+    role: 'edit',
+    items: [
+      { role: 'standard' },
+      { separator: true },
+      { id: 'find', label: l.find, key: 'f' },
+    ],
+  })
+
+  menus.push({
+    title: l.view,
+    items: [
+      { id: 'view:inbox', label: l.inbox, key: '1' },
+      { id: 'view:today', label: l.today, key: '2' },
+      { id: 'view:upcoming', label: l.upcoming, key: '3' },
+      { id: 'view:anytime', label: l.anytime, key: '4' },
+      { id: 'view:someday', label: l.someday, key: '5' },
+      { id: 'view:logbook', label: l.logbook, key: '6' },
+      { id: 'view:kanban', label: l.kanban, key: '7' },
+      { id: 'view:skills', label: l.skills, key: '8' },
+      { id: 'view:links', label: l.links, key: '9' },
+      { separator: true },
+      { id: 'toggle-detail', label: l.toggleDetails, key: 'D' },
+    ],
+  })
+
+  menus.push({
+    role: 'help',
+    items: [{ id: 'website', label: 'tinyjs.app' }],
+  })
+
+  app.menu.set(menus)
+}
+
+function activate(app: TinyApp): void {
+  app.show()
+  app.window('main').show()
+}
+
+async function resolveSkillRoute(app: TinyApp): Promise<void> {
+  let configured = ''
+  try {
+    const saved = await app.store.get(SKILL_ROUTE_DIR_KEY)
+    if (typeof saved === 'string') configured = saved
+  } catch {
+    // first run
+  }
+  if (!configured) {
+    const paths = await app.paths()
+    configured = `${paths.home}/Programming/SKILL-ROUTE`
+  }
+  skillRouteDir = configured
+}
+
+/**
+ * Read SKILL-ROUTE's scan output. Returns null when the directory (or its
+ * `data/skills.json`) is missing so the page can fall back to its snapshot.
+ */
+async function readSkillCatalog() {
+  const file = `${skillRouteDir}/data/skills.json`
+  try {
+    const raw = JSON.parse(decode(await tjs.readFile(file)))
+    const catalog = normalizeCatalog(raw, 'skill-route')
+    skillCatalog = catalog
+    return { catalog, path: file, root: skillRouteDir, error: null as string | null }
+  } catch (error) {
+    return {
+      catalog: skillCatalog,
+      path: file,
+      root: skillRouteDir,
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+const DOC_LIMIT = 400_000
+
+/** Read one SKILL.md for the preview pane (bounded — skills can be huge). */
+async function readSkillDoc(path: string, home: string) {
+  const allowed = [skillRouteDir, home].filter(Boolean)
+  if (!path.endsWith('.md')) return { ok: false, path, body: '', truncated: false, error: 'Not a markdown file' }
+  if (!allowed.some((root) => root && path.startsWith(root))) {
+    return { ok: false, path, body: '', truncated: false, error: 'Outside the scanned roots' }
+  }
+  try {
+    const bytes = await tjs.readFile(path)
+    const truncated = bytes.byteLength > DOC_LIMIT
+    const raw = decode(truncated ? bytes.slice(0, DOC_LIMIT) : bytes)
+    // SKILL.md files start with YAML frontmatter; show the prose, not the metadata.
+    const body = /^---\r?\n[\s\S]*?\r?\n---\r?\n/.test(raw) ? raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '') : raw
+    return { ok: true, path, body, truncated }
+  } catch (error) {
+    return {
+      ok: false,
+      path,
+      body: '',
+      truncated: false,
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+export const api: Record<string, TinyApiHandler> = {
+  load: async () => {
+    const disk = await readDisk()
+    if (disk.library && disk.raw) lastWritten = disk.raw
+    if (disk.library) lastKnown = disk.library
+    return {
+      library: disk.library,
+      path: syncFile,
+      mode: syncMode,
+      found: disk.library !== null,
+    }
+  },
+
+  pull: async () => {
+    const disk = await readDisk()
+    if (disk.library && disk.raw) lastWritten = disk.raw
+    if (disk.library) lastKnown = disk.library
+    return {
+      library: disk.library,
+      path: syncFile,
+      mode: syncMode,
+      found: disk.library !== null,
+    }
+  },
+
+  save: async ({ library }: { library: Library }) =>
+    enqueue(async () => {
+      const disk = await readDisk()
+      if (disk.corrupt && syncFile) {
+        try {
+          await tjs.rename(syncFile, `${syncFile}.corrupt-${Date.now()}`)
+        } catch {
+          // the corrupt file stays; the write below still replaces it
+        }
+      }
+      const incoming = normalizeLibrary(library)
+      const merged = disk.library ? mergeLibraries(disk.library, incoming) : incoming
+      await writeDisk(merged)
+      lastKnown = merged
+      return {
+        library: merged,
+        path: syncFile,
+        mode: syncMode,
+        savedAt: new Date().toISOString(),
+      }
+    }),
+
+  setLocale: async ({ language }: { language: string }, app: TinyApp) => {
+    const next = language === 'zh' ? 'zh' : 'en'
+    if (next !== uiLanguage) {
+      uiLanguage = next
+      setupMenu(app)
+      updateTray(app)
+    }
+    return uiLanguage
+  },
+
+  summary: async ({ today, overdue, inbox }: Summary, app: TinyApp) => {
+    summary = {
+      today: Number(today) || 0,
+      overdue: Number(overdue) || 0,
+      inbox: Number(inbox) || 0,
+    }
+    updateTray(app)
+    return true
+  },
+
+  reveal: async ({ path }: { path: string }, app: TinyApp) => {
+    if (!syncDir || !path || !path.startsWith(syncDir)) return false
+    await app.shell.reveal(path)
+    return true
+  },
+
+  mcpStatus: async () => mcpStatus(),
+
+  /** Live SKILL-ROUTE catalog (the page falls back to its bundled snapshot). */
+  'skills:load': async () => readSkillCatalog(),
+
+  /** One SKILL.md, for the preview pane. */
+  'skills:doc': async ({ path }: { path: string }, app: TinyApp) => {
+    const paths = await app.paths()
+    return readSkillDoc(String(path ?? ''), paths.home)
+  },
+
+  /** Reveal a skill folder in Finder / Explorer. */
+  'skills:reveal': async ({ path }: { path: string }, app: TinyApp) => {
+    if (!path) return false
+    await app.shell.reveal(path)
+    return true
+  },
+
+  /**
+   * Stage 10 — which providers have a key on this machine. Never returns a key,
+   * only whether its environment variable is present and where it was read from.
+   */
+  'agents:env': async ({ providers }: { providers: AgentProvider[] }, app: TinyApp) => {
+    const paths = await app.paths()
+    return providerStatuses(Array.isArray(providers) ? providers : [], paths.data, paths.home)
+  },
+
+  /** Stage 11 — dispatch a prompt to one or more agents (parallel). */
+  'agents:dispatch': async (
+    params: {
+      agentIds?: string[]
+      role?: string
+      taskType?: string
+      prompt?: string
+      taskId?: string | null
+      projectId?: string | null
+    },
+    app: TinyApp,
+  ) => dispatchAgents(app, params),
+
+  /** Stage 10 — one tiny completion to prove endpoint + key + model id. */
+  'agents:test': async (
+    { provider, model }: { provider: AgentProvider; model: AgentModel },
+    app: TinyApp,
+  ) => {
+    const paths = await app.paths()
+    if (!provider || !model) throw new Error('provider and model are required')
+    return testModel(provider, model, paths.data, paths.home)
+  },
+
+  /** Stage 7 — one bounded slice of a project's git history for the graph. */
+  'git:graph': async ({ repo }: { repo: RepoRef }, app: TinyApp) => {
+    const paths = await app.paths()
+    const kind = repo?.kind === 'remote' ? 'remote' : 'local'
+    return gitGraph({ kind, target: String(repo?.target ?? '') }, paths.cache, paths.home)
+  },
+
+  /** Point the catalog at another SKILL-ROUTE checkout. */
+  'skills:setRoot': async ({ path }: { path: string }, app: TinyApp) => {
+    const next = String(path ?? '').trim()
+    if (!next) return skillRouteDir
+    skillRouteDir = next
+    await app.store.set(SKILL_ROUTE_DIR_KEY, next)
+    return skillRouteDir
+  },
+
+  mcpSetEnabled: async ({ enabled }: { enabled: boolean }, app: TinyApp) => {
+    mcpEnabled = Boolean(enabled)
+    await app.store.set('mcp.enabled', mcpEnabled)
+    if (mcpEnabled) await startMcp(app)
+    else await stopMcp(app)
+    return mcpStatus()
+  },
+
+  mcpRotateToken: async ({}, app: TinyApp) => {
+    mcpToken = makeToken()
+    await app.store.set('mcp.token', mcpToken)
+    const wasRunning = Boolean(mcp)
+    await stopMcp(app)
+    if (wasRunning) await startMcp(app)
+    await writeMcpDescriptor(app)
+    return mcpStatus()
+  },
+}
+
+export async function init(app: TinyApp): Promise<void> {
+  try {
+    const saved = await app.store.get('language')
+    if (saved === 'en' || saved === 'zh') {
+      uiLanguage = saved
+    } else {
+      const locale = await app.system.locale()
+      uiLanguage = detectNativeLang(locale?.language)
+    }
+  } catch {
+    uiLanguage = 'en'
+  }
+
+  await resolveStorage(app)
+  await resolveSkillRoute(app)
+  beginWatching(app)
+
+  // MCP: localhost JSON-RPC for agents. The token is generated once and kept
+  // in the app store; the endpoint is only reachable from this machine.
+  try {
+    const savedToken = await app.store.get('mcp.token')
+    mcpToken = typeof savedToken === 'string' && savedToken.length >= 16 ? savedToken : makeToken()
+    if (savedToken !== mcpToken) await app.store.set('mcp.token', mcpToken)
+    const savedPort = Number(await app.store.get('mcp.port'))
+    if (savedPort > 0) mcpPort = savedPort
+    const savedEnabled = await app.store.get('mcp.enabled')
+    mcpEnabled = savedEnabled !== false
+  } catch {
+    mcpToken = mcpToken || makeToken()
+  }
+  if (mcpEnabled) void startMcp(app)
+
+  app.setHideOnClose(true)
+  setupMenu(app)
+  updateTray(app)
+}
+
+export function onMenu(id: string, app: TinyApp): void {
+  if (id === 'close-window') {
+    app.window('main').hide()
+    return
+  }
+  if (id === 'website') {
+    void app.shell.open('https://tinyjs.app')
+    return
+  }
+  if (id === 'find') {
+    activate(app)
+    app.push('menu:action', { id: 'focus-search' })
+    return
+  }
+  activate(app)
+  app.push('menu:action', { id })
+}
+
+export function onTray(id: string | null, app: TinyApp): void {
+  if (id === null || id === 'show' || id === 'count-today' || id === 'count-inbox') {
+    activate(app)
+    return
+  }
+  if (id === 'quit') {
+    app.quit()
+    return
+  }
+  if (id === 'sync') {
+    app.push('menu:action', { id: 'sync' })
+    return
+  }
+  activate(app)
+  app.push('menu:action', { id })
+}
+
+export function onSystem(kind: 'theme' | 'sleep' | 'wake', _value: string, app: TinyApp): void {
+  if (kind === 'wake') updateTray(app)
+}
+
+export function onLocale(locale: { language?: string } | null, app: TinyApp): void {
+  app.push('locale', { language: detectNativeLang(locale?.language) })
+}
+
+/** `tiny-todo://projects/<key>/tasks/<id>` — bring the window up on that item. */
+export function onOpenUrl(url: string, app: TinyApp): void {
+  activate(app)
+  app.push('open:uri', { url })
+}

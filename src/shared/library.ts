@@ -1,0 +1,575 @@
+import {
+  AGENT_ROLES,
+  AGENT_TASK_TYPES,
+  LIBRARY_VERSION,
+  type AgentModel,
+  type AgentProfile,
+  type AgentProvider,
+  type AgentRole,
+  type AgentRun,
+  type AgentTaskType,
+  AGENT_ERROR_CODES,
+  type AgentErrorCode,
+  type Area,
+  type Library,
+  type KanbanStage,
+  type LinkCategory,
+  type McpServer,
+  type McpTransport,
+  type Memo,
+  type Priority,
+  type Project,
+  type RepoRef,
+  type SkillLink,
+  type Tag,
+  type Task,
+  type WebLink,
+} from './types'
+import { slugify } from './uri'
+
+const TOMBSTONE_TTL_DAYS = 60
+
+/**
+ * Canonical list order — the same comparators the entity adapters sort with.
+ *
+ * The page reads its library out of RTK adapters, which sort on `sortComparer`,
+ * while a library read off disk arrives in whatever order it was written. If
+ * `normalizeLibrary` kept the file order, the two would never be equal for the
+ * same data: every save would come back "different", get merged back into the
+ * page, and schedule the next save — an endless `syncStarted → syncSucceeded →
+ * remoteMerged → remoteApplied` cycle. Sorting here makes both sides agree.
+ */
+export const byOrderThenCreated = <T extends { order: number; createdAt: string }>(a: T, b: T) =>
+  a.order - b.order || a.createdAt.localeCompare(b.createdAt)
+
+export const byOrderThenTitle = <T extends { order: number; title: string }>(a: T, b: T) =>
+  a.order - b.order || a.title.localeCompare(b.title)
+
+export const byMemoOrder = (a: Memo, b: Memo) =>
+  Number(b.pinned) - Number(a.pinned) || a.order - b.order || a.createdAt.localeCompare(b.createdAt)
+
+/** Rows that are named rather than titled (providers, models, MCP servers). */
+export const byOrderThenName = <T extends { order: number; name: string }>(a: T, b: T) =>
+  a.order - b.order || a.name.localeCompare(b.name)
+
+/** Newest run first; the board reads it like a logbook. */
+export const byRunThenCreated = (a: AgentRun, b: AgentRun) =>
+  b.startedAt.localeCompare(a.startedAt)
+
+/** Models carry a display `label` instead of a name. */
+export const byOrderThenLabel = <T extends { order: number; label: string }>(a: T, b: T) =>
+  a.order - b.order || a.label.localeCompare(b.label)
+
+/** Pinned links float to the top of their category, like memos do. */
+export const byLinkOrder = (a: WebLink, b: WebLink) =>
+  Number(b.pinned) - Number(a.pinned) || a.order - b.order || a.title.localeCompare(b.title)
+
+type AnyRecord = Record<string, unknown>
+
+function str(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback
+}
+
+function nullableStr(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function num(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function boolean(value: unknown, fallback = false): boolean {
+  return typeof value === 'boolean' ? value : fallback
+}
+
+function idArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+}
+
+function isoOrNow(value: unknown): string {
+  if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return value
+  return new Date().toISOString()
+}
+
+function isRecord(value: unknown): value is AnyRecord {
+  return typeof value === 'object' && value !== null
+}
+
+function stageOf(raw: AnyRecord, status: Task['status'], projectId: string | null, when: Task['when']): KanbanStage {
+  if (raw.stage === 'inbox' || raw.stage === 'todo' || raw.stage === 'doing' || raw.stage === 'done') {
+    return raw.stage
+  }
+  if (status !== 'open') return 'done'
+  if (!projectId && !when) return 'inbox'
+  return 'todo'
+}
+
+export function normalizeTask(raw: AnyRecord): Task {
+  const checklist = Array.isArray(raw.checklist)
+    ? raw.checklist.filter(isRecord).map((item, index) => ({
+        id: str(item.id, `check_${index}`),
+        title: str(item.title),
+        done: boolean(item.done),
+      }))
+    : []
+
+  const repeat = isRecord(raw.repeat)
+    ? {
+        freq: (['daily', 'weekly', 'monthly', 'yearly'] as const).includes(
+          raw.repeat.freq as never,
+        )
+          ? (raw.repeat.freq as 'daily' | 'weekly' | 'monthly' | 'yearly')
+          : 'weekly',
+        interval: Math.max(1, num(raw.repeat.interval, 1)),
+      }
+    : null
+
+  const status: Task['status'] =
+    raw.status === 'completed' || raw.status === 'canceled' ? raw.status : 'open'
+  const projectId = nullableStr(raw.projectId)
+  const when: Task['when'] =
+    raw.when === 'someday' || typeof raw.when === 'string' ? (raw.when as string) : null
+
+  return {
+    id: str(raw.id),
+    title: str(raw.title, 'Untitled'),
+    notes: str(raw.notes),
+    status,
+    stage: stageOf(raw, status, projectId, when),
+    projectId,
+    tagIds: idArray(raw.tagIds),
+    when,
+    deadline: nullableStr(raw.deadline),
+    priority: [0, 1, 2, 3].includes(num(raw.priority)) ? (num(raw.priority) as Priority) : 0,
+    checklist,
+    repeat,
+    order: num(raw.order),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    completedAt: nullableStr(raw.completedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeMemo(raw: AnyRecord, index = 0): Memo {
+  return {
+    id: str(raw.id),
+    taskId: nullableStr(raw.taskId),
+    title: str(raw.title, 'Untitled memo'),
+    body: str(raw.body),
+    pinned: boolean(raw.pinned),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeSkillLink(raw: AnyRecord, index = 0): SkillLink {
+  return {
+    id: str(raw.id),
+    skillId: str(raw.skillId),
+    projectId: str(raw.projectId),
+    note: str(raw.note),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeLinkCategory(raw: AnyRecord, index = 0): LinkCategory {
+  return {
+    id: str(raw.id),
+    title: str(raw.title, 'Category'),
+    color: str(raw.color, '#6d5efc'),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeWebLink(raw: AnyRecord, index = 0): WebLink {
+  const accessMode: WebLink['accessMode'] =
+    raw.accessMode === 'human-only' || raw.accessMode === 'api-endpoint'
+      ? raw.accessMode
+      : 'mcp-proxy'
+  return {
+    id: str(raw.id),
+    categoryId: nullableStr(raw.categoryId),
+    title: str(raw.title, 'Untitled link'),
+    url: str(raw.url),
+    notes: str(raw.notes),
+    accessMode,
+    pinned: boolean(raw.pinned),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeRepo(raw: unknown): RepoRef | null {
+  if (!raw || typeof raw !== 'object') return null
+  const record = raw as AnyRecord
+  const target = str(record.target).trim()
+  if (!target) return null
+  return { kind: record.kind === 'remote' ? 'remote' : 'local', target }
+}
+
+
+/* ── Agent configuration (Stage 10) ──────────────────────────────────────── */
+
+function slug(raw: unknown, fallback: string): string {
+  const value = str(raw)
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  return value || fallback
+}
+
+export function normalizeAgentProvider(raw: AnyRecord, index = 0): AgentProvider {
+  const id = slug(raw.id, `provider-${index + 1}`)
+  return {
+    id,
+    name: str(raw.name, id),
+    kind: 'openai-compatible',
+    baseURL: str(raw.baseURL, 'https://api.example.com/v1'),
+    apiKeyEnv: str(raw.apiKeyEnv, `${id.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`),
+    apiKeyRequired: boolean(raw.apiKeyRequired, true),
+    builtin: boolean(raw.builtin),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeAgentModel(raw: AnyRecord, index = 0): AgentModel {
+  const providerId = slug(raw.providerId, 'unknown')
+  const providerModelId = str(raw.providerModelId) || str(raw.id).replace(/^[^/]+\//, '')
+  return {
+    // the invariant that keeps call logs reconcilable with agent signatures
+    id: `${providerId}/${providerModelId}`,
+    providerId,
+    providerModelId,
+    label: str(raw.label, providerModelId || `model-${index + 1}`),
+    billing: raw.billing === 'paid' ? 'paid' : 'free',
+    contextWindow: Number(raw.contextWindow) > 0 ? Number(raw.contextWindow) : undefined,
+    enabled: raw.enabled === undefined ? true : boolean(raw.enabled),
+    builtin: boolean(raw.builtin),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeAgent(raw: AnyRecord, index = 0): AgentProfile {
+  const role = (AGENT_ROLES as readonly string[]).includes(str(raw.role))
+    ? (str(raw.role) as AgentRole)
+    : 'worker'
+  const taskType = (AGENT_TASK_TYPES as readonly string[]).includes(str(raw.taskType))
+    ? (str(raw.taskType) as AgentTaskType)
+    : 'coding'
+  return {
+    id: slug(raw.id, `agent-${index + 1}`),
+    name: str(raw.name, `Agent ${index + 1}`),
+    role,
+    taskType,
+    modelId: nullableStr(raw.modelId),
+    systemPrompt: str(raw.systemPrompt),
+    mcpServerIds: Array.isArray(raw.mcpServerIds) ? raw.mcpServerIds.map((value) => str(value)).filter(Boolean) : [],
+    enabled: raw.enabled === undefined ? true : boolean(raw.enabled),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeMcpServer(raw: AnyRecord, index = 0): McpServer {
+  const transport: McpTransport = raw.transport === 'stdio' ? 'stdio' : 'http'
+  return {
+    id: slug(raw.id, `mcp-${index + 1}`),
+    name: str(raw.name, `MCP ${index + 1}`),
+    transport,
+    endpoint: str(raw.endpoint),
+    args: Array.isArray(raw.args) ? raw.args.map((value) => str(value)).filter(Boolean) : [],
+    tokenEnv: str(raw.tokenEnv),
+    builtin: boolean(raw.builtin),
+    enabled: raw.enabled === undefined ? true : boolean(raw.enabled),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeAgentRun(raw: AnyRecord, index = 0): AgentRun {
+  const status: AgentRun['status'] =
+    raw.status === 'ok' || raw.status === 'error' || raw.status === 'canceled' ? raw.status : 'running'
+  const errorCode = (AGENT_ERROR_CODES as readonly string[]).includes(str(raw.errorCode))
+    ? (str(raw.errorCode) as AgentErrorCode)
+    : null
+  return {
+    id: str(raw.id, `run-${index + 1}`),
+    agentId: str(raw.agentId),
+    agentName: str(raw.agentName),
+    modelId: str(raw.modelId),
+    billing: raw.billing === 'paid' ? 'paid' : 'free',
+    role: str(raw.role) as AgentRole,
+    taskType: str(raw.taskType) as AgentTaskType,
+    taskId: nullableStr(raw.taskId),
+    projectId: nullableStr(raw.projectId),
+    prompt: str(raw.prompt),
+    status,
+    errorCode,
+    error: str(raw.error),
+    output: str(raw.output),
+    durationMs: num(raw.durationMs),
+    startedAt: isoOrNow(raw.startedAt),
+    finishedAt: nullableStr(raw.finishedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+  }
+}
+
+export function normalizeProject(raw: AnyRecord, index = 0): Project {
+  const id = str(raw.id)
+  return {
+    id,
+    key: slugify(str(raw.key) || str(raw.title), slugify(id, `p-${index + 1}`)),
+    title: str(raw.title, 'Untitled project'),
+    notes: str(raw.notes),
+    areaId: nullableStr(raw.areaId),
+    color: str(raw.color, '#6d5efc'),
+    icon: str(raw.icon, 'list'),
+    repo: normalizeRepo(raw.repo),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    completedAt: nullableStr(raw.completedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeArea(raw: AnyRecord, index = 0): Area {
+  return {
+    id: str(raw.id),
+    title: str(raw.title, 'Untitled area'),
+    color: str(raw.color, '#8e8e93'),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+export function normalizeTag(raw: AnyRecord, index = 0): Tag {
+  return {
+    id: str(raw.id),
+    title: str(raw.title, 'tag'),
+    color: str(raw.color, '#30b0c7'),
+    order: num(raw.order, index),
+    createdAt: isoOrNow(raw.createdAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+    deletedAt: nullableStr(raw.deletedAt),
+  }
+}
+
+/** Coerce anything that came off disk (or a stale file) into a valid library. */
+export function normalizeLibrary(raw: unknown): Library {
+  if (!isRecord(raw)) {
+    return {
+      version: LIBRARY_VERSION,
+      tasks: [],
+      memos: [],
+      projects: [],
+      areas: [],
+      tags: [],
+      skillLinks: [],
+      linkCategories: [],
+      links: [],
+      agentProviders: [],
+      agentModels: [],
+      agents: [],
+      mcpServers: [],
+      agentRuns: [],
+      billingPolicy: 'any',
+      linksSeededAt: null,
+      agentsSeededAt: null,
+      updatedAt: new Date(0).toISOString(),
+    }
+  }
+
+  const tasks = Array.isArray(raw.tasks)
+    ? raw.tasks.filter(isRecord).map(normalizeTask).filter((task) => task.id.length > 0)
+    : []
+  const memos = Array.isArray(raw.memos)
+    ? raw.memos
+        .filter(isRecord)
+        .map((memo, index) => normalizeMemo(memo, index))
+        .filter((memo) => memo.id.length > 0)
+    : []
+  const projects = Array.isArray(raw.projects)
+    ? raw.projects
+        .filter(isRecord)
+        .map((project, index) => normalizeProject(project, index))
+        .filter((project) => project.id.length > 0)
+    : []
+  dedupeKeys(projects)
+  const areas = Array.isArray(raw.areas)
+    ? raw.areas
+        .filter(isRecord)
+        .map((area, index) => normalizeArea(area, index))
+        .filter((area) => area.id.length > 0)
+    : []
+  const tags = Array.isArray(raw.tags)
+    ? raw.tags
+        .filter(isRecord)
+        .map((tag, index) => normalizeTag(tag, index))
+        .filter((tag) => tag.id.length > 0)
+    : []
+  const skillLinks = Array.isArray(raw.skillLinks)
+    ? raw.skillLinks
+        .filter(isRecord)
+        .map((link, index) => normalizeSkillLink(link, index))
+        .filter((link) => link.id.length > 0 && link.skillId.length > 0)
+    : []
+  const linkCategories = Array.isArray(raw.linkCategories)
+    ? raw.linkCategories
+        .filter(isRecord)
+        .map((category, index) => normalizeLinkCategory(category, index))
+        .filter((category) => category.id.length > 0)
+    : []
+  const links = Array.isArray(raw.links)
+    ? raw.links
+        .filter(isRecord)
+        .map((link, index) => normalizeWebLink(link, index))
+        .filter((link) => link.id.length > 0 && link.url.length > 0)
+    : []
+  const agentProviders = Array.isArray(raw.agentProviders)
+    ? raw.agentProviders
+        .filter(isRecord)
+        .map((provider, index) => normalizeAgentProvider(provider, index))
+        .filter((provider) => provider.id.length > 0)
+    : []
+  const agentModels = Array.isArray(raw.agentModels)
+    ? raw.agentModels
+        .filter(isRecord)
+        .map((model, index) => normalizeAgentModel(model, index))
+        .filter((model) => model.providerModelId.length > 0)
+    : []
+  const agents = Array.isArray(raw.agents)
+    ? raw.agents
+        .filter(isRecord)
+        .map((agent, index) => normalizeAgent(agent, index))
+        .filter((agent) => agent.id.length > 0)
+    : []
+  const agentRuns = Array.isArray(raw.agentRuns)
+    ? raw.agentRuns
+        .filter(isRecord)
+        .map((run, index) => normalizeAgentRun(run, index))
+        .filter((run) => run.id.length > 0 && run.agentId.length > 0)
+    : []
+  const mcpServers = Array.isArray(raw.mcpServers)
+    ? raw.mcpServers
+        .filter(isRecord)
+        .map((server, index) => normalizeMcpServer(server, index))
+        .filter((server) => server.id.length > 0)
+    : []
+
+  return {
+    version: LIBRARY_VERSION,
+    tasks: pruneTombstones(tasks).sort(byOrderThenCreated),
+    memos: pruneTombstones(memos).sort(byMemoOrder),
+    projects: pruneTombstones(projects).sort(byOrderThenCreated),
+    areas: pruneTombstones(areas).sort(byOrderThenCreated),
+    tags: pruneTombstones(tags).sort(byOrderThenTitle),
+    skillLinks: pruneTombstones(skillLinks).sort(byOrderThenCreated),
+    linkCategories: pruneTombstones(linkCategories).sort(byOrderThenTitle),
+    links: pruneTombstones(links).sort(byLinkOrder),
+    agentProviders: pruneTombstones(agentProviders).sort(byOrderThenName),
+    agentModels: pruneTombstones(agentModels).sort(byOrderThenLabel),
+    agents: pruneTombstones(agents).sort(byOrderThenCreated),
+    mcpServers: pruneTombstones(mcpServers).sort(byOrderThenName),
+  agentRuns: pruneTombstones(agentRuns).sort(byRunThenCreated),
+    billingPolicy: raw.billingPolicy === 'strict' ? 'strict' : 'any',
+    linksSeededAt: nullableStr(raw.linksSeededAt),
+    agentsSeededAt: nullableStr(raw.agentsSeededAt),
+    updatedAt: isoOrNow(raw.updatedAt),
+  }
+}
+
+/** Project keys address `tiny-todo://projects/<key>`; keep them unique. */
+function dedupeKeys(projects: Project[]): void {
+  const seen = new Map<string, number>()
+  for (const project of projects) {
+    const base = project.key
+    const count = seen.get(base) ?? 0
+    seen.set(base, count + 1)
+    if (count > 0) project.key = `${base}-${count + 1}`
+  }
+}
+
+function pruneTombstones<T extends { deletedAt: string | null }>(items: T[]): T[] {
+  const cutoff = Date.now() - TOMBSTONE_TTL_DAYS * 86_400_000
+  return items.filter((item) => !item.deletedAt || Date.parse(item.deletedAt) > cutoff)
+}
+
+function newer<T extends { updatedAt: string }>(a: T, b: T): T {
+  const aTime = Date.parse(a.updatedAt)
+  const bTime = Date.parse(b.updatedAt)
+  if (Number.isNaN(aTime)) return b
+  if (Number.isNaN(bTime)) return a
+  return bTime > aTime ? b : a
+}
+
+function mergeList<T extends { id: string; updatedAt: string }>(base: T[], incoming: T[]): T[] {
+  const byId = new Map<string, T>()
+  for (const item of base) byId.set(item.id, item)
+  for (const item of incoming) {
+    const existing = byId.get(item.id)
+    byId.set(item.id, existing ? newer(existing, item) : item)
+  }
+  return [...byId.values()]
+}
+
+/**
+ * Item-level last-write-wins merge. Used in the page when iCloud hands us a
+ * file written elsewhere, and in the backend before every save so a write
+ * can never silently drop tasks another device added.
+ */
+export function mergeLibraries(base: Library, incoming: Library): Library {
+  const a = normalizeLibrary(base)
+  const b = normalizeLibrary(incoming)
+
+  const updatedA = Date.parse(a.updatedAt) || 0
+  const updatedB = Date.parse(b.updatedAt) || 0
+
+  return normalizeLibrary({
+    version: LIBRARY_VERSION,
+    tasks: mergeList(a.tasks, b.tasks),
+    memos: mergeList(a.memos, b.memos),
+    projects: mergeList(a.projects, b.projects),
+    areas: mergeList(a.areas, b.areas),
+    tags: mergeList(a.tags, b.tags),
+    skillLinks: mergeList(a.skillLinks, b.skillLinks),
+    linkCategories: mergeList(a.linkCategories, b.linkCategories),
+    links: mergeList(a.links, b.links),
+    agentProviders: mergeList(a.agentProviders, b.agentProviders),
+    agentModels: mergeList(a.agentModels, b.agentModels),
+    agents: mergeList(a.agents, b.agents),
+    mcpServers: mergeList(a.mcpServers, b.mcpServers),
+    agentRuns: mergeList(a.agentRuns, b.agentRuns),
+    // a single switch: whoever changed it last wins, like any scalar
+    billingPolicy: b.billingPolicy,
+    // Seeding is a one-way latch: once either side has written the starter
+    // catalog, a device that never seeded must not lay it down again.
+    linksSeededAt: a.linksSeededAt ?? b.linksSeededAt,
+    agentsSeededAt: a.agentsSeededAt ?? b.agentsSeededAt,
+    updatedAt: new Date(Math.max(updatedA, updatedB)).toISOString(),
+  })
+}

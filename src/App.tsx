@@ -1,0 +1,396 @@
+import { useEffect, useState } from 'react'
+import { useAppDispatch, useAppSelector } from '@/store/hooks'
+import { uiActions } from '@/store/uiSlice'
+import { Sidebar } from '@/components/Sidebar'
+import { Header } from '@/components/Header'
+import { TaskList } from '@/components/TaskList'
+import { SkillBrowser } from '@/components/SkillBrowser'
+import { LinkBoard } from '@/components/LinkBoard'
+import { AgentAcademy } from '@/components/AgentAcademy'
+import { Dock } from '@/components/Dock'
+import { TaskDetail } from '@/components/TaskDetail'
+import { MemoEditor } from '@/components/MemoEditor'
+import { CommandPalette } from '@/components/CommandPalette'
+import { SettingsDialog } from '@/components/SettingsDialog'
+import { Toast } from '@/components/Toast'
+import { LibraryItemDialog } from '@/components/LibraryItemDialog'
+import { focusQuickAdd } from '@/components/QuickAdd'
+import {
+  selectAgentsSeededAt,
+  selectLibraryLoaded,
+  selectMemos,
+  selectProjects,
+  selectTasks,
+} from '@/store/selectors'
+import { entitiesActions } from '@/store/librarySlice'
+import { starterAgentConfig } from '@/lib/agents'
+import { parseTodoUri } from '@/shared/uri'
+import { startSync, syncNow } from '@/lib/sync'
+import { call, isDesktop, on } from '@/lib/bridge'
+import { detectLang } from '@/i18n/translations'
+
+const VIEW_KEYS = [
+  'inbox',
+  'today',
+  'upcoming',
+  'anytime',
+  'someday',
+  'logbook',
+  'kanban',
+  'skills',
+  'links',
+  'agents',
+] as const
+
+export default function App() {
+  const dispatch = useAppDispatch()
+  const theme = useAppSelector((state) => state.ui.theme)
+  const palette = useAppSelector((state) => state.ui.palette)
+  const [themeReady, setThemeReady] = useState(false)
+  const [paletteReady, setPaletteReady] = useState(false)
+  const language = useAppSelector((state) => state.ui.language)
+  const systemLanguage = useAppSelector((state) => state.ui.systemLanguage)
+  const [languageReady, setLanguageReady] = useState(false)
+  const selectedId = useAppSelector((state) => state.ui.selectedTaskId)
+  const selectedSkillId = useAppSelector((state) => state.ui.selectedSkillId)
+  const detailOpen = useAppSelector((state) => state.ui.detailOpen)
+  const memoId = useAppSelector((state) => state.ui.memoId)
+  const viewKind = useAppSelector((state) => state.ui.view.kind)
+  const memos = useAppSelector(selectMemos)
+  const agentsSeeded = useAppSelector(selectAgentsSeededAt)
+  const libraryLoaded = useAppSelector(selectLibraryLoaded)
+  const tasks = useAppSelector(selectTasks)
+  const projects = useAppSelector(selectProjects)
+  const [newProjectOpen, setNewProjectOpen] = useState(false)
+
+  useEffect(() => {
+    void startSync()
+  }, [])
+
+  // Stage 10: lay down the default providers / models / agent roster once the
+  // library is on screen. The reducer is idempotent, so a second device that
+  // already has them (or a re-run) changes nothing.
+  useEffect(() => {
+    if (agentsSeeded || !libraryLoaded) return
+    dispatch(entitiesActions.agentsSeeded(starterAgentConfig()))
+  }, [agentsSeeded, libraryLoaded, dispatch])
+
+  // Restore the saved appearance preference once.
+  useEffect(() => {
+    const apply = (value: unknown) => {
+      if (value === 'light' || value === 'dark' || value === 'system') {
+        dispatch(uiActions.setTheme(value))
+      }
+      setThemeReady(true)
+    }
+    if (isDesktop) {
+      void tiny.store.get('theme').then(apply)
+    } else {
+      apply(localStorage.getItem('todo.theme'))
+    }
+  }, [dispatch])
+
+  // Restore the saved palette once (it is independent of light / dark).
+  useEffect(() => {
+    const apply = (value: unknown) => {
+      if (value === 'violet' || value === 'sand') dispatch(uiActions.setPalette(value))
+      setPaletteReady(true)
+    }
+    if (isDesktop) {
+      void tiny.store.get('palette').then(apply, () => apply(null))
+    } else {
+      apply(localStorage.getItem('todo.palette'))
+    }
+  }, [dispatch])
+
+  // The palette is a data attribute on <html>; `index.css` maps every token
+  // from it, so a switch repaints without touching a single component. Applied
+  // immediately, persisted only after the saved value has been read (otherwise
+  // the first render would write the default over it).
+  useEffect(() => {
+    document.documentElement.dataset.palette = palette
+  }, [palette])
+
+  useEffect(() => {
+    if (!paletteReady) return
+    if (isDesktop) void tiny.store.set('palette', palette)
+    else localStorage.setItem('todo.palette', palette)
+  }, [palette, paletteReady])
+
+  // Apply light / dark / system — no persistence here.
+  useEffect(() => {
+    const root = document.documentElement
+    const apply = (dark: boolean) => {
+      root.classList.toggle('dark', dark)
+      root.style.colorScheme = dark ? 'dark' : 'light'
+      dispatch(uiActions.setDark(dark))
+    }
+
+    if (theme === 'light' || theme === 'dark') {
+      apply(theme === 'dark')
+      return
+    }
+
+    // Every later callback is gated on `live`: a pending native call that
+    // resolves after the user picked light / dark must not repaint the window.
+    let live = true
+    const follow = (dark: boolean) => {
+      if (live) apply(dark)
+    }
+    const media = window.matchMedia('(prefers-color-scheme: dark)')
+    follow(media.matches)
+
+    if (isDesktop) {
+      void tiny.theme.get().then((result) => {
+        if (result) follow(result.dark)
+      })
+      const off = tiny.theme.on((dark) => follow(dark))
+      return () => {
+        live = false
+        off()
+      }
+    }
+
+    const handler = (event: MediaQueryListEvent) => follow(event.matches)
+    media.addEventListener('change', handler)
+    return () => {
+      live = false
+      media.removeEventListener('change', handler)
+    }
+  }, [theme, dispatch])
+
+  // Persist only after the saved preference has been read.
+  useEffect(() => {
+    if (!themeReady) return
+    if (isDesktop) void tiny.store.set('theme', theme)
+    else localStorage.setItem('todo.theme', theme)
+  }, [theme, themeReady])
+
+  // Restore the saved language and follow the system locale.
+  useEffect(() => {
+    const applySaved = (value: unknown) => {
+      if (value === 'system' || value === 'en' || value === 'zh') {
+        dispatch(uiActions.setLanguage(value))
+      }
+      setLanguageReady(true)
+    }
+    if (isDesktop) {
+      void tiny.store.get('language').then(applySaved, () => applySaved(null))
+    } else {
+      applySaved(localStorage.getItem('todo.language'))
+    }
+
+    const detect = (tag?: string | null) =>
+      dispatch(uiActions.setSystemLanguage(detectLang(tag ?? navigator.language)))
+
+    detect(navigator.language)
+    if (isDesktop) {
+      void tiny.system
+        .locale()
+        .then((value) => {
+          if (value?.language) detect(value.language)
+        })
+        .catch(() => {})
+    }
+  }, [dispatch])
+
+  // Apply the resolved language: persist it, tag the document and translate
+  // the native menu bar / tray in the backend.
+  useEffect(() => {
+    if (!languageReady) return
+    const resolved = language === 'system' ? systemLanguage : language
+    document.documentElement.lang = resolved === 'zh' ? 'zh-CN' : 'en'
+    if (isDesktop) {
+      void tiny.store.set('language', language)
+      void call('setLocale', { language: resolved }).catch(() => {})
+    } else {
+      localStorage.setItem('todo.language', language)
+    }
+  }, [language, systemLanguage, languageReady])
+
+  // The backend reports system language changes.
+  useEffect(() => {
+    return on('locale', (payload) => {
+      const value = (payload as { language?: string })?.language
+      dispatch(uiActions.setSystemLanguage(detectLang(value ?? navigator.language)))
+    })
+  }, [dispatch])
+
+  // `tiny-todo://` links (from the dev project, an agent, or a browser).
+  useEffect(() => {
+    return on('open:uri', (payload) => {
+      const url = (payload as { url?: string })?.url
+      const link = url ? parseTodoUri(url) : null
+      if (!url || !link) return
+      if (link.skillId) {
+        dispatch(uiActions.setView({ kind: 'skills' }))
+        dispatch(uiActions.selectSkill(link.skillId))
+        return
+      }
+      const project = link.project
+        ? (projects.find((item) => item.key === link.project || item.id === link.project) ?? null)
+        : null
+      if (link.project && !project) {
+        dispatch(uiActions.showToast({ message: `Unknown project “${link.project}”` }))
+        return
+      }
+      if (project) dispatch(uiActions.setView({ kind: 'project', id: project.id }))
+      if (link.memoId) {
+        const memo = memos.find((item) => item.id === link.memoId && !item.deletedAt)
+        if (!memo) {
+          dispatch(uiActions.showToast({ message: `Unknown memo “${link.memoId}”` }))
+          return
+        }
+        if (memo.taskId) {
+          const memoTask = tasks.find((item) => item.id === memo.taskId && !item.deletedAt)
+          if (memoTask?.projectId) {
+            dispatch(uiActions.setView({ kind: 'project', id: memoTask.projectId }))
+          }
+          dispatch(uiActions.selectTask(memo.taskId))
+          dispatch(uiActions.setDetailOpen(true))
+        }
+        dispatch(uiActions.openMemo(memo.id))
+        return
+      }
+      if (link.taskId) {
+        dispatch(uiActions.selectTask(link.taskId))
+        dispatch(uiActions.setDetailOpen(true))
+      }
+    })
+  }, [dispatch, projects, memos, tasks])
+
+  // Native menu bar / tray actions.
+  useEffect(() => {
+    return on('menu:action', (payload) => {
+      const id = (payload as { id?: string })?.id
+      if (!id) return
+      switch (id) {
+        case 'new-task':
+          focusQuickAdd()
+          break
+        case 'new-project':
+          setNewProjectOpen(true)
+          break
+        case 'sync':
+          void syncNow()
+          break
+        case 'settings':
+          dispatch(uiActions.setSettingsOpen(true))
+          break
+        case 'focus-search':
+          document.getElementById('todo-search')?.focus()
+          break
+        case 'toggle-detail':
+          dispatch(uiActions.setDetailOpen(!detailOpen))
+          break
+        default: {
+          const match = /^view:(inbox|today|upcoming|anytime|someday|logbook|kanban|skills|links)$/.exec(id)
+          if (match) {
+            dispatch(uiActions.setView({ kind: match[1] as (typeof VIEW_KEYS)[number] }))
+          }
+        }
+      }
+    })
+  }, [dispatch, detailOpen])
+
+  useEffect(() => {
+    const createProject = () => setNewProjectOpen(true)
+    window.addEventListener('todo:new-project', createProject)
+    return () => window.removeEventListener('todo:new-project', createProject)
+  }, [])
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      const meta = event.metaKey || event.ctrlKey
+      const target = event.target as HTMLElement | null
+      const typing = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA'
+
+      if (!meta) {
+        if (event.key === 'Escape' && !typing) {
+          // Let an open popover/dialog consume Escape first (Radix closes it);
+          // otherwise dismissing a date picker would also close the details.
+          if (document.querySelector('[data-radix-popper-content-wrapper], [role="dialog"]')) return
+          if (memoId) {
+            dispatch(uiActions.closeMemo())
+            return
+          }
+          if (viewKind === 'skills' && selectedSkillId) {
+            dispatch(uiActions.selectSkill(null))
+            return
+          }
+          if (selectedId) dispatch(uiActions.selectTask(null))
+        }
+        return
+      }
+
+      const key = event.key.toLowerCase()
+      if (key === 'n' && !event.shiftKey) {
+        event.preventDefault()
+        focusQuickAdd()
+      } else if (key === 'k') {
+        event.preventDefault()
+        dispatch(uiActions.setPaletteOpen(true))
+      } else if (key === ',') {
+        event.preventDefault()
+        dispatch(uiActions.setSettingsOpen(true))
+      } else if (key === 'f') {
+        event.preventDefault()
+        document.getElementById('todo-search')?.focus()
+      } else if (key === 'r' && event.shiftKey) {
+        event.preventDefault()
+        void syncNow()
+      } else if (key === 'd' && event.shiftKey) {
+        event.preventDefault()
+        if (selectedId) dispatch(uiActions.setDetailOpen(!detailOpen))
+      } else if (key === 'n' && event.shiftKey) {
+        event.preventDefault()
+        setNewProjectOpen(true)
+      } else if (['1', '2', '3', '4', '5', '6', '7', '8', '9'].includes(key)) {
+        event.preventDefault()
+        dispatch(uiActions.setView({ kind: VIEW_KEYS[Number(key) - 1] }))
+      }
+    }
+
+    // Capture phase: inspect overlays (a popover/dialog closing on Escape)
+    // before Radix's document listener tears them down.
+    window.addEventListener('keydown', handler, true)
+    return () => window.removeEventListener('keydown', handler, true)
+  }, [dispatch, selectedId, detailOpen, memoId, viewKind, selectedSkillId])
+
+  return (
+    <div className="relative flex h-full w-full overflow-hidden bg-bg text-fg">
+      <Sidebar />
+      <main className="relative flex min-w-0 flex-1 flex-col bg-bg">
+        <Header />
+        <div className="flex min-h-0 flex-1">
+          {memoId ? (
+            <MemoEditor />
+          ) : viewKind === 'skills' ? (
+            <SkillBrowser />
+          ) : viewKind === 'links' ? (
+            <LinkBoard />
+          ) : viewKind === 'agents' ? (
+            <AgentAcademy />
+          ) : (
+            <>
+              <TaskList />
+              <TaskDetail />
+            </>
+          )}
+        </div>
+        <Dock />
+      </main>
+
+      <CommandPalette />
+      <SettingsDialog />
+      <LibraryItemDialog
+        open={newProjectOpen}
+        onOpenChange={setNewProjectOpen}
+        kind="project"
+        editingId={null}
+      />
+      <Toast />
+    </div>
+  )
+}

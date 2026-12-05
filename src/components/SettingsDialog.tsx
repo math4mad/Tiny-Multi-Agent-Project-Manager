@@ -1,0 +1,438 @@
+import { useEffect, useState } from 'react'
+import {
+  Check,
+  Cloud,
+  Copy,
+  FolderOpen,
+  HardDrive,
+  Laptop,
+  Moon,
+  Plug,
+  RefreshCw,
+  RotateCw,
+  Sun,
+  ExternalLink,
+} from 'lucide-react'
+import { cn } from '@/lib/utils'
+import { useAppDispatch, useAppSelector } from '@/store/hooks'
+import { uiActions, type LanguageMode, type PaletteId, type ThemeMode } from '@/store/uiSlice'
+import { PALETTES } from '@/store/uiSlice'
+import { PALETTE_PREVIEW } from '@/lib/palettes'
+import { selectCounts, selectTags, selectProjects } from '@/store/selectors'
+import { syncNow } from '@/lib/sync'
+import { isDesktop, call, on, openExternal } from '@/lib/bridge'
+import { Button } from './ui/button'
+import { Dialog, DialogContent } from './ui/dialog'
+import { useT } from '@/i18n'
+
+function PalettePicker({ value, onChange }: { value: PaletteId; onChange: (value: PaletteId) => void }) {
+  const { t } = useT()
+  return (
+    <div className="grid grid-cols-2 gap-1.5">
+      {PALETTES.map((id) => {
+        const preview = PALETTE_PREVIEW[id]
+        const active = value === id
+        return (
+          <button
+            key={id}
+            type="button"
+            onClick={() => onChange(id)}
+            className={cn(
+              'group flex items-center gap-2 rounded-lg border p-1.5 text-left transition-colors',
+              active ? 'border-accent/60 bg-accent-soft' : 'border-line hover:bg-hover',
+            )}
+          >
+            <span className="flex h-7 w-9 shrink-0 overflow-hidden rounded-[5px] border border-line">
+              <span
+                className="flex-1"
+                style={{ background: preview.light.bg }}
+                aria-hidden
+              >
+                <span
+                  className="m-auto mt-1.5 block size-1.5 rounded-full"
+                  style={{ background: preview.light.accent }}
+                />
+              </span>
+              <span
+                className="flex-1"
+                style={{ background: preview.dark.bg }}
+                aria-hidden
+              >
+                <span
+                  className="m-auto mt-1.5 block size-1.5 rounded-full"
+                  style={{ background: preview.dark.accent }}
+                />
+              </span>
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[12px] font-medium">{t(preview.labelKey)}</span>
+            </span>
+            {active ? <Check className="size-3.5 shrink-0 text-accent" /> : null}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function Segment({ value, onChange }: { value: ThemeMode; onChange: (value: ThemeMode) => void }) {
+  const { t } = useT()
+  const options: { value: ThemeMode; label: string; icon: typeof Sun }[] = [
+    { value: 'system', label: t('settings.system'), icon: Laptop },
+    { value: 'light', label: t('settings.light'), icon: Sun },
+    { value: 'dark', label: t('settings.dark'), icon: Moon },
+  ]
+  return (
+    <div className="flex rounded-lg bg-hover p-0.5 dark:bg-black/25">
+      {options.map((option) => {
+        const Icon = option.icon
+        return (
+          <button
+            key={option.value}
+            type="button"
+            onClick={() => onChange(option.value)}
+            className={cn(
+              'flex flex-1 items-center justify-center gap-1.5 rounded-[7px] px-2 py-1 text-[11.5px] font-medium transition-all',
+              value === option.value ? 'bg-panel text-fg shadow-sm' : 'text-muted hover:text-fg',
+            )}
+          >
+            <Icon className="size-3.5" />
+            {option.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function LanguageSegment({
+  value,
+  onChange,
+}: {
+  value: LanguageMode
+  onChange: (value: LanguageMode) => void
+}) {
+  const { t } = useT()
+  const options: { value: LanguageMode; label: string }[] = [
+    { value: 'system', label: t('settings.langSystem') },
+    { value: 'en', label: t('settings.langEnglish') },
+    { value: 'zh', label: t('settings.langChinese') },
+  ]
+  return (
+    <div className="flex rounded-lg bg-hover p-0.5 dark:bg-black/25">
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          onClick={() => onChange(option.value)}
+          className={cn(
+            'flex flex-1 items-center justify-center gap-1.5 rounded-[7px] px-2 py-1 text-[11.5px] font-medium transition-all',
+            value === option.value ? 'bg-panel text-fg shadow-sm' : 'text-muted hover:text-fg',
+          )}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+export interface McpStatus {
+  enabled: boolean
+  running: boolean
+  port: number
+  url: string | null
+  sseUrl: string | null
+  token: string
+  calls: number
+  lastCallAt: string | null
+  error: string | null
+  config: { mcpServers: Record<string, unknown> } | null
+}
+
+function CopyButton({ value, label }: { value: string; label: string }) {
+  const { t } = useT()
+  const [copied, setCopied] = useState(false)
+  return (
+    <button
+      type="button"
+      title={copied ? t('settings.mcpCopied') : label}
+      onClick={() => {
+        void navigator.clipboard.writeText(value).then(() => {
+          setCopied(true)
+          setTimeout(() => setCopied(false), 1400)
+        })
+      }}
+      className="rounded p-1 text-muted transition-colors hover:bg-hover hover:text-fg"
+    >
+      {copied ? <Check className="size-3.5 text-[#30d158]" /> : <Copy className="size-3.5" />}
+    </button>
+  )
+}
+
+function McpSection() {
+  const { locale, t, tn } = useT()
+  const [status, setStatus] = useState<McpStatus | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (!isDesktop) return
+    void call<McpStatus>('mcpStatus').then(setStatus, () => setStatus(null))
+    return on('mcp:status', (data) => setStatus(data as McpStatus))
+  }, [])
+
+  if (!isDesktop) return null
+
+  const toggle = async () => {
+    if (!status) return
+    setBusy(true)
+    try {
+      setStatus(await call<McpStatus>('mcpSetEnabled', { enabled: !status.enabled }))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const rotate = async () => {
+    setBusy(true)
+    try {
+      setStatus(await call<McpStatus>('mcpRotateToken', {}))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="space-y-2">
+      <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted">
+        {t('settings.mcp')}
+      </div>
+      <div className="rounded-xl border border-line bg-hover/40 p-3">
+        <div className="flex items-center gap-2">
+          <div
+            className={cn(
+              'flex size-7 items-center justify-center rounded-lg',
+              status?.running ? 'bg-[#30d158]/12 text-[#30d158]' : 'bg-hover text-muted',
+            )}
+          >
+            <Plug className="size-4" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 text-[12.5px] font-medium">
+              {status?.running ? t('settings.mcpRunning') : t('settings.mcpStopped')}
+              {status?.running ? (
+                <span className="size-1.5 rounded-full bg-[#30d158]" aria-hidden />
+              ) : null}
+            </div>
+            <div className="truncate text-[11px] text-muted">
+              {status?.error
+                ? status.error
+                : status?.url
+                  ? status.url
+                  : t('settings.mcpUnavailable')}
+            </div>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => void toggle()} disabled={busy}>
+            {status?.enabled ? t('settings.mcpDisable') : t('settings.mcpEnable')}
+          </Button>
+        </div>
+
+        {status?.running && status.url ? (
+          <div className="mt-2.5 space-y-1.5">
+            <div className="flex items-center gap-1.5 rounded-lg border border-line bg-panel px-2 py-1">
+              <span className="text-[10px] uppercase tracking-wide text-muted">
+                {t('settings.mcpEndpoint')}
+              </span>
+              <code className="min-w-0 flex-1 truncate text-[11px]">{status.url}</code>
+              <CopyButton value={status.url} label={t('settings.mcpCopy')} />
+            </div>
+            <div className="flex items-center gap-1.5 rounded-lg border border-line bg-panel px-2 py-1">
+              <span className="text-[10px] uppercase tracking-wide text-muted">
+                {t('settings.mcpToken')}
+              </span>
+              <code className="min-w-0 flex-1 truncate text-[11px] text-muted">
+                {'•'.repeat(12)}
+                {status.token.slice(-4)}
+              </code>
+              <CopyButton value={status.token} label={t('settings.mcpCopy')} />
+              <button
+                type="button"
+                title={t('settings.mcpRotate')}
+                onClick={() => void rotate()}
+                disabled={busy}
+                className="rounded p-1 text-muted transition-colors hover:bg-hover hover:text-fg"
+              >
+                <RotateCw className="size-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  if (status.config) {
+                    void navigator.clipboard.writeText(JSON.stringify(status.config, null, 2))
+                  }
+                }}
+              >
+                <Copy className="size-3.5" />
+                {t('settings.mcpCopyConfig')}
+              </Button>
+              <span className="ml-auto text-[10.5px] text-muted">
+                {status.lastCallAt
+                  ? tn('settings.mcpCalls', status.calls)
+                  : t('settings.mcpIdle')}
+              </span>
+            </div>
+            <p className="text-[10.5px] leading-relaxed text-muted/80">
+              {t('settings.mcpHint')}
+              {status.lastCallAt
+                ? ` · ${new Date(status.lastCallAt).toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' })}`
+                : ''}
+            </p>
+          </div>
+        ) : (
+          <p className="mt-2 text-[10.5px] leading-relaxed text-muted/80">
+            {t('settings.mcpDesc')}
+          </p>
+        )}
+      </div>
+    </section>
+  )
+}
+
+export function SettingsDialog() {
+  const dispatch = useAppDispatch()
+  const { locale, t, tn } = useT()
+  const open = useAppSelector((state) => state.ui.settingsOpen)
+  const theme = useAppSelector((state) => state.ui.theme)
+  const palette = useAppSelector((state) => state.ui.palette)
+  const language = useAppSelector((state) => state.ui.language)
+  const sync = useAppSelector((state) => state.sync)
+  const counts = useAppSelector(selectCounts)
+  const projects = useAppSelector(selectProjects)
+  const tags = useAppSelector(selectTags)
+  const [version, setVersion] = useState('0.1.0')
+
+  useEffect(() => {
+    if (!isDesktop) return
+    void tiny.app.info().then((info) => setVersion(info.version))
+  }, [])
+
+  const reveal = () => {
+    if (!sync.path) return
+    const folder = sync.path.replace(/\/[^/]+$/, '')
+    void call('reveal', { path: folder })
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => dispatch(uiActions.setSettingsOpen(next))}>
+      <DialogContent title={t('settings.title')} description={t('settings.description')} className="w-[min(92vw,460px)]">
+        <div className="space-y-5 px-5 pb-5 pt-2">
+          <section className="space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted">{t('settings.appearance')}</div>
+            <Segment value={theme} onChange={(value) => dispatch(uiActions.setTheme(value))} />
+          </section>
+
+          <section className="space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted">{t('settings.palette')}</div>
+            <PalettePicker value={palette} onChange={(value) => dispatch(uiActions.setPalette(value))} />
+            <p className="text-[10.5px] leading-relaxed text-muted/80">{t('settings.paletteHint')}</p>
+          </section>
+
+          <section className="space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted">{t('settings.language')}</div>
+            <LanguageSegment value={language} onChange={(value) => dispatch(uiActions.setLanguage(value))} />
+          </section>
+
+          <section className="space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted">{t('settings.icloud')}</div>
+            <div className="rounded-xl border border-line bg-hover/40 p-3">
+              <div className="flex items-center gap-2">
+                <div
+                  className={cn(
+                    'flex size-7 items-center justify-center rounded-lg',
+                    sync.mode === 'icloud' ? 'bg-[#0a84ff]/12 text-[#0a84ff]' : 'bg-hover text-muted',
+                  )}
+                >
+                  {sync.mode === 'icloud' ? <Cloud className="size-4" /> : <HardDrive className="size-4" />}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[12.5px] font-medium">
+                    {sync.mode === 'icloud'
+                      ? t('settings.icloud')
+                      : sync.mode === 'local'
+                        ? t('settings.localStorage')
+                        : t('settings.browserPreview')}
+                  </div>
+                  <div className="truncate text-[11px] text-muted" title={sync.path ?? undefined}>
+                    {sync.path ?? t('settings.browserPreviewDesc')}
+                  </div>
+                </div>
+                {sync.mode === 'icloud' ? <Check className="size-4 text-[#30d158]" /> : null}
+              </div>
+
+              <div className="mt-2.5 flex items-center gap-1.5">
+                <Button variant="secondary" size="sm" onClick={() => void syncNow()}>
+                  <RefreshCw className={cn('size-3.5', sync.status === 'saving' && 'animate-spin')} />
+                  {t('settings.syncNow')}
+                </Button>
+                <Button variant="ghost" size="sm" onClick={reveal} disabled={!sync.path}>
+                  <FolderOpen className="size-3.5" />
+                  {t('settings.showInFinder')}
+                </Button>
+                <span className="ml-auto text-[10.5px] text-muted">
+                  {sync.lastSavedAt
+                    ? t('settings.synced', {
+                        time: new Date(sync.lastSavedAt).toLocaleTimeString(locale, {
+                          hour: 'numeric',
+                          minute: '2-digit',
+                        }),
+                      })
+                    : t('settings.notSynced')}
+                </span>
+              </div>
+              {sync.remoteUpdates > 0 ? (
+                <div className="mt-1.5 text-[10.5px] text-muted">
+                  {tn('settings.merged', sync.remoteUpdates)}
+                </div>
+              ) : null}
+            </div>
+          </section>
+
+          <McpSection />
+
+          <section className="space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted">{t('settings.data')}</div>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                { label: t('settings.openTodos'), value: counts.inbox + counts.today + counts.upcoming + counts.anytime + counts.someday },
+                { label: t('settings.completed'), value: counts.logbook },
+                { label: t('settings.projects'), value: projects.length },
+                { label: t('settings.tags'), value: tags.length },
+              ].map((stat) => (
+                <div key={stat.label} className="rounded-lg border border-line bg-panel px-2.5 py-2">
+                  <div className="text-[16px] font-semibold tabular-nums leading-tight">{stat.value}</div>
+                  <div className="text-[10.5px] text-muted">{stat.label}</div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="flex items-center justify-between border-t border-line pt-3 text-[11px] text-muted">
+            <span>
+              {t('settings.builtWith', { version })}
+            </span>
+            <button
+              type="button"
+              onClick={() => openExternal('https://tinyjs.app')}
+              className="flex items-center gap-1 transition-colors hover:text-fg"
+            >
+              tinyjs.app <ExternalLink className="size-3" />
+            </button>
+          </section>
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}

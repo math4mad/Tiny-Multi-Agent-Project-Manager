@@ -1,36 +1,78 @@
-# New clone to Todo 
+# Tiny Multi-Agent Project Manager
 
-本项目为 /Users/mac/Programming/TinyJS/Tiny-Todo 的 重构版从 Stage11 分支迁出
+本项目为 `/Users/mac/Programming/TinyJS/Tiny-Todo` 的重构版，从 **Stage11** 分支迁出。
+代码基线就停在 Stage11 快照，之后的一切演进都在本仓库里发生。
 
-##  考虑
-1. 没有考虑到多Agent 同时在一台机器开发的问题， 今早发生了代码的污染， 所以迁出 使用git worktree +bench 目录的方法来为多Agent提供接入文件夹
-2. 从刚开始的Todo List 演化为 Multi-Agent-Project-Manager 项目，所以文档也要相应改变
-因此单独切换到这个目录
+## 考虑
+
+1. 多 Agent 同时在一台机器开发会互相污染代码（已实际发生过）。所以迁出到独立目录，
+   用 **git worktree** 给每个 Agent / 每个分支一个独立接入文件夹。
+2. 项目从 Todo List 演化为 Multi-Agent-Project-Manager，文档要相应改变。
+
+## 目录结构（git worktree 布局）
+
+```
+Tiny-Multi-Agent-Project-Manager/     ← 仓库根，HEAD 在 meta 分支
+├── .git/                             ← 唯一的 git 目录
+├── .gitignore                        ← 忽略 /Main/ 与 /worktree/
+├── AGENTS.MD                         ← 本文件（根目录只放它 + git 元数据）
+├── Main/                             ← worktree，分支 main —— 主开发线
+└── worktree/
+    ├── w1/                           ← worktree，分支 w1 —— Agent 1
+    └── w2/                           ← worktree，分支 w2 —— Agent 2
+```
+
+- **根目录只放 git 初始化文件和 AGENTS.MD**，不放任何代码。
+- 根工作区在 `meta` 分支上，只跟踪 `AGENTS.MD`、`.gitignore`、`.agents/`（项目技能）。
+- `Main/`、`worktree/*` 是真正的 git worktree，`node_modules` / `.env` / `dist` / `.build`
+  各目录独立，不跨 worktree 共享。
+
+### 常用命令
+
+```sh
+git worktree list                                   # 谁在哪个分支、哪个目录
+git worktree add -b w3 worktree/w3 main             # 新开一个 Agent 工作区
+git worktree remove worktree/w3                     # 用完回收（分支保留）
+git -C Main status                                  # 进入某个 worktree 前先看状态
+```
+
+新 worktree 是干净检出：没有 `node_modules`、没有 `.env`。开工前在**该 worktree 内**
+执行 `npm install`，并从 `Main/.env` 复制密钥文件（`.env` 不会进 git）。
 
 ## 要求
 
-根据提示词访问Stage 目录对应文件
-
+根据提示词访问 `Main/Stage/` 目录下对应的 Stage 文件。
 
 ---
->以下是操作信息
+> 以下是操作信息
 
 ## Todo link (human ↔ agent)
 
 This project is tracked by the Todo app under a reserved project key.
 
-- Project key: `tiny-todo`
-- Board: `tiny-todo://projects/tiny-todo/tasks`
-- Config: [`tiny-todo.json`](tiny-todo.json)
+- Project key: `tiny-mapm`
+- Board: `tiny-todo://projects/tiny-mapm/tasks`
+- Repo: `/Users/mac/Programming/Tiny-Multi-Agent-Project-Manager`
 
-Keep the two sides in sync:
+Keep the two sides in sync. The Todo app lives in `Main/`:
 
 ```sh
+cd Main
 node scripts/todo-init.mjs   # ensure_project: idempotent, safe to re-run
 ```
 
-Agents read and write tasks through the app's MCP server
-(`http://127.0.0.1:7317/mcp`, token in Todo → Settings → MCP). Address the
-project by key (`tiny-todo`), by its `tiny-todo://` link, or by title in
-`todo` tool calls. When work is planned or finished, add/complete the matching
+Agents read and write tasks through the app's built-in MCP server. The port is
+**random per launch** — read the live URL/token from:
+
+```sh
+~/Library/Application\ Support/com.todo.desktop/mcp.json
+```
+
+Address the project by key (`tiny-mapm`), by its `tiny-todo://` link, or by title
+in `todo` tool calls. When work is planned or finished, add/complete the matching
 task in that project instead of keeping a parallel list.
+
+## iCloud
+
+同名同步文件夹：`~/Library/Mobile Documents/com~apple~CloudDocs/Tiny-Multi-Agent-Project-Manager`
+（终端访问 iCloud 需要给终端 **完全磁盘访问** 权限）
